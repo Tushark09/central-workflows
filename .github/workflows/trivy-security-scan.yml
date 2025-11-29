@@ -1,0 +1,168 @@
+name: Reusable Trivy Security Scan
+
+on:
+  workflow_call:
+    inputs:
+      scan-type:
+        type: string
+        default: "fs"
+
+      scan-ref:
+        type: string
+        default: "."
+
+      severity:
+        type: string
+        default: "CRITICAL,HIGH"
+
+      format:
+        type: string
+        default: "table"
+
+      ignore-unfixed:
+        type: boolean
+        default: true
+
+      gcs-bucket-path:
+        type: string
+        default: "gs://trivy-policy-gcp-learning-tushar/trivyignore.yaml"
+
+permissions:
+  id-token: write
+  contents: read
+  pull-requests: write
+  security-events: write
+
+jobs:
+  trivy-scan:
+    name: Trivy Security Scan
+    runs-on: ubuntu-latest
+
+    steps:
+
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      ###############################################
+      # Authenticate using GCP Workload Identity
+      ###############################################
+      - name: GCP Auth (OIDC)
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: projects/380489167294/locations/global/workloadIdentityPools/github-pool/providers/github-provider
+          service_account: svc-tf-sa-gcp-learning-tushar@gcp-learning-tushar.iam.gserviceaccount.com
+
+      ###############################################
+      # Setup gcloud
+      ###############################################
+      - name: Setup gcloud
+        uses: google-github-actions/setup-gcloud@v2
+
+      ###############################################
+      # Fetch Trivy Ignore policy
+      ###############################################
+      - name: Download trivyignore.yaml
+        run: |
+          echo "Downloading centralized Trivy policy"
+          gsutil cp ${{ inputs.gcs-bucket-path }} .trivyignore
+          cat .trivyignore
+
+      ###############################################
+      # Run Trivy (table output)
+      ###############################################
+      - name: Trivy scan (table)
+        uses: aquasecurity/trivy-action@master
+        with:
+          scan-type: ${{ inputs.scan-type }}
+          scan-ref: ${{ inputs.scan-ref }}
+          format: "table"
+          severity: ${{ inputs.severity }}
+          exit-code: "0"
+          ignore-unfixed: ${{ inputs.ignore-unfixed }}
+          trivyignores: ".trivyignore"
+          output: "trivy-results.txt"
+        continue-on-error: true
+
+      ###############################################
+      # Run Trivy (JSON output)
+      ###############################################
+      - name: Trivy scan (json)
+        uses: aquasecurity/trivy-action@master
+        with:
+          scan-type: ${{ inputs.scan-type }}
+          scan-ref: ${{ inputs.scan-ref }}
+          format: "json"
+          severity: ${{ inputs.severity }}
+          exit-code: "0"
+          ignore-unfixed: ${{ inputs.ignore-unfixed }}
+          trivyignores: ".trivyignore"
+          output: "trivy-results.json"
+        continue-on-error: true
+
+      ###############################################
+      # Parse results
+      ###############################################
+      - name: Generate summary
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y jq
+
+          CRITICAL=$(jq '[.Results[]?.Vulnerabilities[]? | select(.Severity=="CRITICAL")] | length' trivy-results.json || echo 0)
+          HIGH=$(jq '[.Results[]?.Vulnerabilities[]? | select(.Severity=="HIGH")] | length' trivy-results.json || echo 0)
+          MEDIUM=$(jq '[.Results[]?.Vulnerabilities[]? | select(.Severity=="MEDIUM")] | length' trivy-results.json || echo 0)
+          LOW=$(jq '[.Results[]?.Vulnerabilities[]? | select(.Severity=="LOW")] | length' trivy-results.json || echo 0)
+
+          TOTAL=$((CRITICAL+HIGH+MEDIUM+LOW))
+
+          echo "TOTAL=$TOTAL" >> $GITHUB_ENV
+          echo "CRITICAL=$CRITICAL" >> $GITHUB_ENV
+          echo "HIGH=$HIGH" >> $GITHUB_ENV
+          echo "MEDIUM=$MEDIUM" >> $GITHUB_ENV
+          echo "LOW=$LOW" >> $GITHUB_ENV
+
+      ###############################################
+      # Comment on PR
+      ###############################################
+      - name: PR Comment
+        if: github.event_name == 'pull_request'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+
+            const output = fs.readFileSync('trivy-results.txt', 'utf8')
+                              .substring(0, 60000);
+
+            const msg = `
+            ## 🛡️ Trivy Scan Result
+
+            **Summary**
+            - 🔴 Critical: ${process.env.CRITICAL}
+            - 🟠 High: ${process.env.HIGH}
+            - 🟡 Medium: ${process.env.MEDIUM}
+            - 🔵 Low: ${process.env.LOW}
+            - 📊 Total: ${process.env.TOTAL}
+
+            ### Detailed Output
+
+            \`\`\`
+            ${output}
+            \`\`\`
+            `;
+
+                        await github.rest.issues.createComment({
+                          owner: context.repo.owner,
+                          repo: context.repo.repo,
+                          issue_number: context.issue.number,
+                          body: msg
+                        });
+
+      ###############################################
+      # Cleanup
+      ###############################################
+      - name: Cleanup
+        if: always()
+        run: |
+          rm -f .trivyignore
+          rm -f trivy-results.txt
+          rm -f trivy-results.json
